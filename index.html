@@ -54,9 +54,18 @@ const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 const calm=matchMedia('(prefers-reduced-motion:reduce)');
 
 /* ---------- layout ---------- */
-function resize(){
-  const w=cv.clientWidth,h=cv.clientHeight,old=H; if(!w||!h)return;
-  const q=getComputedStyle($('safe')),n=e=>parseFloat(q['padding'+e])||0,sl=n('Left'),st=n('Top'),aw=w-sl-n('Right'),ah=h-st-n('Bottom');
+// Foldables report in-between sizes while they turn, so the size is checked on every frame, not just on a resize event.
+const safeCss=getComputedStyle($('safe'));
+let shape='';
+function fit(){
+  const w=cv.clientWidth,h=cv.clientHeight,p=e=>clamp(parseFloat(safeCss['padding'+e])||0,0,100);
+  const a=[w,h,p('Top'),p('Right'),p('Bottom'),p('Left'),devicePixelRatio||1],key=a.join();
+  if(!w||!h||key===shape)return;
+  const first=!shape,was=land; shape=key; resize(...a);
+  if(!first&&was!==land&&(mode==='play'||mode==='goal'))show('pause'); // the ends moved: let both players find theirs
+}
+function resize(w,h,st,sr,sb,sl){
+  const aw=w-sl-sr,ah=h-st-sb,old=H;
   dpr=Math.min(devicePixelRatio||1,2.5);
   cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr);
   land=aw>ah;
@@ -66,6 +75,7 @@ function resize(){
   const f=H/old; puck.y*=f; for(const m of M){m.y*=f;m.ty*=f}
   trail.length=rings.length=0;
   const p=toScreen(0,H/2); $('pause').style.left=clamp(p[0],24,w-24)+'px'; $('pause').style.top=clamp(p[1],24,h-24)+'px';
+  const q=toScreen(W/2,H/2); $('menu').style.left=q[0]+'px'; $('menu').style.top=q[1]+'px';
   paintTable();
 }
 const toScreen=(x,y)=>land?[ox+y*k,oy+(W-x)*k]:[ox+x*k,oy+y*k];
@@ -123,31 +133,62 @@ function draw(now){
   M.forEach(mallet);
 }
 
-/* ---------- sound ---------- */
-function tone(f,d,v,type='triangle',to){
-  if(!sound||!ac)return; const t=ac.currentTime,o=ac.createOscillator(),a=ac.createGain();
-  o.type=type;o.frequency.setValueAtTime(f,t); if(to)o.frequency.exponentialRampToValueAtTime(to,t+d);
-  a.gain.setValueAtTime(v,t);a.gain.exponentialRampToValueAtTime(.001,t+d);
-  o.connect(a).connect(ac.destination);o.start(t);o.stop(t+d);
+/* ---------- sound: all made on the spot, no files ---------- */
+let out=null,noise=null,slide=null,tHit=0;
+function wake(){ // phones only allow sound after a tap, and may stop it when the app is left
+  try{
+    if(!ac){
+      try{navigator.audioSession.type='playback'}catch{} // play even with the iPhone set to silent
+      ac=new (window.AudioContext||webkitAudioContext)();
+      const lim=ac.createDynamicsCompressor(); out=ac.createGain(); out.gain.value=sound?1:0; out.connect(lim).connect(ac.destination);
+      noise=ac.createBuffer(1,ac.sampleRate,ac.sampleRate); const d=noise.getChannelData(0); for(let i=0;i<d.length;i++)d[i]=Math.random()*2-1;
+      const src=ac.createBufferSource(),bp=ac.createBiquadFilter(); slide=ac.createGain(); // the puck gliding on air
+      src.buffer=noise;src.loop=true;bp.type='bandpass';bp.frequency.value=1100;bp.Q.value=.7;slide.gain.value=0;
+      src.connect(bp).connect(slide).connect(out);src.start();
+    }
+    if(ac.state!=='running')ac.resume().catch(()=>{});
+  }catch{ac=null}
 }
-let tHit=0;
-function knock(x,y,power,wall){
-  const n=performance.now(); if(power<14||n-tHit<35)return; tHit=n;
-  tone(wall?420:760,.07,clamp(power/500,.04,.4),'triangle',wall?200:300);
+function fade(v,d,t){const a=ac.createGain();a.gain.setValueAtTime(.0001,t);a.gain.linearRampToValueAtTime(v,t+.004);a.gain.exponentialRampToValueAtTime(.0001,t+d);a.connect(out);return a}
+function tone(f,d,v,type='triangle',to=f,at=0){
+  if(!ac||!sound)return; const t=ac.currentTime+at,o=ac.createOscillator();
+  o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+d);o.connect(fade(v,d,t));o.start(t);o.stop(t+d);
+}
+function hiss(f,d,v,at=0,q=1){
+  if(!ac||!sound)return; const t=ac.currentTime+at,n=ac.createBufferSource(),b=ac.createBiquadFilter();
+  n.buffer=noise;b.type='bandpass';b.frequency.value=f;b.Q.value=q;n.connect(b).connect(fade(v,d,t));n.start(t,Math.random()*.4);n.stop(t+d);
+}
+const play_={
+  mallet(p){tone(1500+p*500,.05,.5*p,'triangle',700);tone(240,.09,.6*p,'sine',120);hiss(3200,.035,.8*p)},   // hard plastic clack
+  wall(p){tone(520+p*160,.07,.4*p,'triangle',260);tone(150,.1,.5*p,'sine',80);hiss(1500,.04,.5*p)},          // duller rail knock
+  post(){tone(1870,.35,.25,'sine');tone(2790,.25,.14,'sine')},                                               // metal ding
+  goal(){tone(330,.3,.5,'sine',70);hiss(500,.25,.7);                                                          // puck drops, then the horn
+    for(const f of [233,294,349])tone(f,.85,.13,'sawtooth',f,.18);for(let j=0;j<5;j++)hiss(1000+j*130,1.3,.16,.2+j*.06,.5)},
+  serve(){tone(500,.07,.3,'triangle',330);tone(330,.1,.25,'triangle',240,.08)},
+  start(){tone(2350,.13,.16,'square',2450);tone(2350,.32,.16,'square',2300,.18)},                            // referee's whistle
+  win(){[523,659,784,1047,784,1047].forEach((f,j)=>{const at=1.1+j*.14;tone(f,j===5?.8:.2,.24,'square',f,at);tone(f/2,j===5?.8:.2,.24,'triangle',f/2,at)})},
+  tap(){tone(880,.06,.25,'triangle',1100)}
+};
+function knock(x,y,power,kind){
+  const n=performance.now(); if(power<12||n-tHit<30)return; tHit=n;
+  play_[kind](clamp(power/260,.12,1));
   if(!calm.matches&&power>60)rings.push({x,y,t:n});
+}
+function glide(){
+  if(slide)slide.gain.setTargetAtTime(mode==='play'&&puck.on?Math.min(Math.hypot(puck.vx,puck.vy)/VMAX,1)*.09:0,ac.currentTime,.04);
 }
 
 /* ---------- physics ---------- */
 const home=()=>M.forEach(m=>{if(m.id===null){m.tx=50;m.ty=m.i?H-20:20}});
 function serve(y){Object.assign(puck,{x:50,y,vx:0,vy:0,on:true});trail.length=0}
 function hold(m){m.x=clamp(m.x,MR,W-MR);m.y=m.i?clamp(m.y,H/2+MR,H-MR):clamp(m.y,MR,H/2-MR)}
-function bounce(nx,ny,e){const v=puck.vx*nx+puck.vy*ny;if(v<0){puck.vx-=(1+e)*v*nx;puck.vy-=(1+e)*v*ny;knock(puck.x,puck.y,-v,true)}}
+function bounce(nx,ny,e,kind='wall'){const v=puck.vx*nx+puck.vy*ny;if(v<0){puck.vx-=(1+e)*v*nx;puck.vy-=(1+e)*v*ny;knock(puck.x,puck.y,-v,kind)}}
 function walls(){
   const p=puck,mouth=Math.abs(p.x-50)<GOAL/2;
   if(mouth&&(p.y<PR||p.y>H-PR)){ // in a goal mouth: only the two posts can stop it
     for(const px of [50-GOAL/2,50+GOAL/2]){
       const py=p.y<H/2?0:H,dx=p.x-px,dy=p.y-py,d=Math.hypot(dx,dy);
-      if(d<PR&&d>0){p.x=px+dx/d*PR;p.y=py+dy/d*PR;bounce(dx/d,dy/d,.8)}
+      if(d<PR&&d>0){p.x=px+dx/d*PR;p.y=py+dy/d*PR;bounce(dx/d,dy/d,.8,'post')}
     } return;
   }
   const cx=clamp(p.x,CORNER,W-CORNER),cy=clamp(p.y,CORNER,H-CORNER),dx=p.x-cx,dy=p.y-cy;
@@ -160,15 +201,15 @@ function strike(m){
   if(d<.001){dx=0;dy=m.i?-1:1;d=1}
   const nx=dx/d,ny=dy/d; p.x=m.x+nx*R;p.y=m.y+ny*R;
   const v=(p.vx-m.vx)*nx+(p.vy-m.vy)*ny;
-  if(v<0){p.vx-=1.8*v*nx;p.vy-=1.8*v*ny;knock(p.x,p.y,-v,false)}
+  if(v<0){p.vx-=1.8*v*nx;p.vy-=1.8*v*ny;knock(p.x,p.y,-v,'mallet')}
   walls();
   // pinned against a wall: the mallet gives way, so the puck is never crushed
   const ex=p.x-m.x,ey=p.y-m.y,e=Math.hypot(ex,ey); if(e<R&&e>0){m.x-=ex/e*(R-e);m.y-=ey/e*(R-e);hold(m)}
 }
 function goal(i){
   scorer=i;score[i]++;puck.on=false;trail.length=0;
-  [523,659,784].forEach((f,j)=>setTimeout(()=>tone(f,.22,.22,'square'),j*90));
-  if(score[i]>=WIN)show('over');else{mode='goal';wait=1.1}
+  play_.goal();
+  if(score[i]>=WIN){play_.win();show('over')}else{mode='goal';wait=1.1}
 }
 function step(dt){
   const n=Math.ceil(dt*600),h=dt/n,from=M.map(m=>[m.x,m.y]);
@@ -190,12 +231,12 @@ function step(dt){
   if(puck.on){trail.push([puck.x,puck.y]);if(trail.length>9)trail.shift()}
 }
 function frame(now){
-  const dt=clamp((now-last)/1000,0,.034);last=now;
+  const dt=clamp((now-last)/1000,0,.034);last=now; fit();
   if(dt&&(mode==='play'||mode==='goal')){
     step(dt);
-    if(mode==='goal'&&(wait-=dt)<=0){mode='play';serve(scorer?H/2-20:H/2+20)} // the player who conceded gets the puck
+    if(mode==='goal'&&(wait-=dt)<=0){mode='play';serve(scorer?H/2-20:H/2+20);play_.serve()} // the player who conceded gets the puck
   }
-  draw(now);requestAnimationFrame(frame);
+  glide();draw(now);requestAnimationFrame(frame);
 }
 
 /* ---------- touch: one finger per half ---------- */
@@ -219,20 +260,20 @@ function show(m){
   $('go').textContent=m==='pause'?'Resume':m==='over'?'Rematch':'Start';
 }
 function play(fresh){
-  try{ac??=new (window.AudioContext||webkitAudioContext)();ac.resume()}catch{}
+  wake();fresh?play_.start():play_.tap();
   if(fresh){score=[0,0];home();M.forEach(m=>{m.x=m.tx;m.y=m.ty});serve(H/2);mode='play'}else mode=back;
   $('menu').hidden=true;$('pause').hidden=false;
 }
 $('go').onclick=()=>play(mode!=='pause');
 $('fresh').onclick=()=>play(true);
-$('pause').onclick=()=>show('pause');
-$('snd').onclick=()=>{sound=!sound;$('snd').textContent=sound?'Sound on':'Sound off';$('snd').setAttribute('aria-pressed',sound)};
+$('pause').onclick=()=>{play_.tap();show('pause')};
+addEventListener('pointerup',()=>{if(ac&&ac.state!=='running')wake()});
+$('snd').onclick=()=>{sound=!sound;wake();if(out)out.gain.value=sound?1:0;play_.tap();$('snd').textContent=sound?'Sound on':'Sound off';$('snd').setAttribute('aria-pressed',sound)};
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&(mode==='play'||mode==='goal'))show('pause')});
 
 /* ---------- start ---------- */
-addEventListener('resize',resize);
 function boot(d){
-  resize();home();M.forEach(m=>{m.x=m.tx;m.y=m.ty});serve(H/2);
+  fit();home();M.forEach(m=>{m.x=m.tx;m.y=m.ty});serve(H/2);
   if(d&&Array.isArray(d.score)&&d.score.some(Boolean)&&!d.score.some(s=>s>=WIN)){score=d.score;mode='play';show('pause')}
   document.fonts?.load('20px "Lilita One"').catch(()=>{});
   requestAnimationFrame(frame);
