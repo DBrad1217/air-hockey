@@ -1,5 +1,5 @@
 // Saves the game on the phone so it opens with no internet, and picks up updates in the background.
-const NAME = 'air-hockey-v2';
+const NAME = 'air-hockey-v3';
 const FILES = ['./', 'index.html', 'icon.png', 'manifest.webmanifest'];
 self.addEventListener('install', e => {
   self.skipWaiting();
